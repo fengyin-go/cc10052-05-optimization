@@ -15,6 +15,8 @@ class Settings:
             "http://localhost:5202",
         ]
     )
+    # 允许任意本地端口（vite/preview/临时静态服务）直连接口，便于本地 E2E。
+    allowed_origin_regex: str = r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$"
     page_size_default: int = 20
     page_size_max: int = 200
 

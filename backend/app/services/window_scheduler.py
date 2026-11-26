@@ -8,6 +8,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any
 
+from app.services import retirement_flow as flow
 from app.services.base import BaseModuleService
 from app.store import store
 
@@ -16,11 +17,105 @@ class WindowSchedulerService(BaseModuleService):
     MODULE = "window_scheduler"
     ENTITY = "调度计划"
     OPERATION_TERM = "计算"
-    LIST_FIELDS = ["计划名称", "指标编码", "窗口粒度", "下次窗口", "上次状态"]
+    LIST_FIELDS = [
+        "计划名称", "指标编码", "窗口粒度", "下次窗口", "上次状态",
+        "窗口编号", "窗口编码", "窗口名称", "受理状态", "领取状态", "实际口径版本",
+    ]
     REQUIRED_FIELDS = ["计划名称", "指标编码", "窗口粒度"]
     STATUS_ORDER = ["待执行", "执行中", "已完成", "执行失败"]
     ACTION_RULES = {"立即执行": "执行中", "暂停计划": "待执行"}
     NEGATIVE_ACTIONS = []
+
+    CLAIM_ACTIONS = {
+        "领取", "领取窗口", "作业领取", "领取并执行", "claim", "acquire",
+    }
+    EXECUTE_ACTIONS = {"执行", "启动", "启动作业", "execute", "run"}
+    MANUAL_ACTIONS = {"转人工", "转人工处理", "人工处理", "transfer_manual", "manual"}
+    REPLAY_ACTIONS = {"复算", "回放", "按原口径复算", "原口径回放", "replay"}
+    NEXT_ACTIONS = {"触发下一窗口", "调度下一窗口", "下一窗口", "trigger_next", "next_window"}
+    ELIGIBILITY_ACTIONS = {"资格", "领取资格", "执行资格", "校验资格", "eligibility"}
+
+    def _is_window_row(self, entry: dict[str, Any]) -> bool:
+        return entry.get("记录类型") == "窗口" or bool(entry.get("窗口编号") or entry.get("窗口编码"))
+
+    def list_entries(self, *, filters=None, keyword=None, status=None, page=1, size=20):
+        """兼容窗口双状态：主状态「已受理」+ 领取状态「待领取」。
+        按 已受理/待领取 过滤时，窗口行的任一状态字段命中即返回。"""
+        if status not in ("已受理", "待领取"):
+            return super().list_entries(
+                filters=filters, keyword=keyword, status=status, page=page, size=size)
+
+        rows, _ = super().list_entries(
+            filters=filters, keyword=keyword, status=None, page=1, size=1_000_000)
+        rows = [
+            r for r in rows
+            if r.get("status") == status
+            or r.get("受理状态") == status
+            or r.get("领取状态") == status
+        ]
+        total = len(rows)
+        start = (page - 1) * size
+        return rows[start:start + size], total
+
+    def run_action(
+        self,
+        entry_id: int,
+        action: str,
+        context: dict[str, Any] | None = None,
+    ):
+        context = context or {}
+        entry = store.find(self.MODULE, entry_id)
+        if entry is None:
+            return None, f"{self.ENTITY} {entry_id} 不存在或已归档"
+
+        # 触发下一窗口不依赖具体行 id（但仍允许挂在任意计划行动作上）
+        if action in self.NEXT_ACTIONS:
+            result = flow.trigger_next_window(context)
+            return result.get("window") or entry, result["message"], self._extra(result)
+
+        if action in self.ELIGIBILITY_ACTIONS:
+            decision = flow.issue_qualification(entry)
+            return entry, "服务端资格判定完成", {
+                "ok": True, "eligibility": decision, "qualification": decision,
+                "资格": decision, "eligible": decision.get("eligible"),
+            }
+
+        if action in self.REPLAY_ACTIONS:
+            result = flow.replay_window(entry_id, context)
+            return result.get("window") or entry, result["message"], self._extra(result)
+
+        if action in self.MANUAL_ACTIONS:
+            result = flow.transfer_manual(entry_id, context)
+            return result.get("window") or entry, result["message"], self._extra(result)
+
+        if action in self.CLAIM_ACTIONS:
+            result = flow.claim_window(entry_id, context)
+            return result.get("window") or entry, result["message"], self._extra(result)
+
+        # 窗口行上的「立即执行 / 执行」必须先过服务端资格判定，不能像旧页面那样直接翻状态
+        if action in self.EXECUTE_ACTIONS or (action == "立即执行" and self._is_window_row(entry)):
+            result = flow.claim_window(entry_id, context)
+            return result.get("window") or entry, result["message"], self._extra(result)
+
+        return super().run_action(entry_id, action, context)
+
+    @staticmethod
+    def _extra(result: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "ok": bool(result.get("ok")),
+            "window": result.get("window"),
+            "batch": result.get("batch"),
+            "batches": result.get("batches"),
+            "job": result.get("job") or result.get("compute"),
+            "eligibility": result.get("eligibility") or result.get("qualification"),
+            "qualification": result.get("qualification") or result.get("eligibility"),
+            "impacts": result.get("impacts"),
+            "idempotent": result.get("idempotent"),
+            "stale": result.get("stale"),
+            "eligible": result.get("eligible"),
+            "actual_caliber": result.get("actual_caliber"),
+            "实际口径版本": result.get("实际口径版本"),
+        }
 
     # ---- 业务扩展：窗口调度与状态回写 ----
 

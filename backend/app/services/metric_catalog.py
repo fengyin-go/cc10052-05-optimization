@@ -8,6 +8,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any
 
+from app.services import retirement_flow as flow
 from app.services.base import BaseModuleService
 from app.store import store
 
@@ -22,7 +23,49 @@ class MetricCatalogService(BaseModuleService):
     ACTION_RULES = {"生效口径": "已生效", "废弃口径": "已废弃"}
     NEGATIVE_ACTIONS = []
 
-    # ---- 业务扩展：口径治理与版本下发 ----
+    RETIRE_ACTIONS = {
+        "废弃口径", "退役口径", "退役", "发起退役", "确认退役", "确认废弃",
+        "retire", "deprecate", "confirm_retire",
+    }
+    PREVIEW_ACTIONS = {"退役影响清单", "退役预览", "查看退役影响", "retirement_impact", "impact"}
+
+    def run_action(
+        self,
+        entry_id: int,
+        action: str,
+        context: dict[str, Any] | None = None,
+    ):
+        context = context or {}
+        if action in self.PREVIEW_ACTIONS or (
+            action in self.RETIRE_ACTIONS and context.get("preview") is True
+        ):
+            impact = flow.build_impact(entry_id, context)
+            entry = store.find(self.MODULE, entry_id)
+            return entry, impact.get("message", "退役影响清单已生成"), {
+                "ok": bool(impact.get("ok")),
+                "impact": impact,
+                "retirement_impact": impact,
+                "impacts": impact.get("impacts", []),
+                "影响清单": impact.get("impacts", []),
+            }
+
+        if action in self.RETIRE_ACTIONS:
+            result = flow.confirm_retirement(entry_id, context)
+            metric_entry = store.find(self.MODULE, entry_id)
+            extra = {
+                "ok": bool(result.get("ok")),
+                # retirement/record 是退役单；entry 仍返回口径定义本身，
+                # 保持通用动作接口 entry.status == 已废弃 的既有契约。
+                "retirement": result.get("retirement") or result.get("record"),
+                "record": result.get("record"),
+                "impact": result.get("impact"),
+                "impacts": result.get("impacts", []),
+                "影响清单": result.get("影响清单", []),
+                "goto": result.get("goto", "/window_scheduler"),
+            }
+            return metric_entry, result["message"], extra
+
+        return super().run_action(entry_id, action, context)
 
     def activate_metric(self, entry_id: int) -> dict[str, Any]:
         """生效指标口径并自动创建指标计算作业。"""
@@ -46,21 +89,9 @@ class MetricCatalogService(BaseModuleService):
         return {"ok": True, "message": f"口径 {entry.get('指标编码')} 已生效并创建计算作业"}
 
     def deprecate_metric(self, entry_id: int) -> dict[str, Any]:
-        """废弃指标口径并联动下线引用该口径的查询接口。"""
-        entry = store.find(self.MODULE, entry_id)
-        if entry is None:
-            return {"ok": False, "message": "口径不存在"}
-        metric_code = str(entry.get("指标编码", ""))
-        entry["status"] = "已废弃"
-        entry["pending"] = False
-        api_rows = [
-            a for a in store.rows("metric_api")
-            if a.get("指标编码") == metric_code and a.get("status") == "已上线"
-        ]
-        for api in api_rows:
-            api["status"] = "已下线"
-            api["pending"] = False
-        return {"ok": True, "message": f"口径已废弃，联动下线 {len(api_rows)} 个查询接口"}
+        """废弃指标口径并联动下线引用该口径的查询接口（改造为退役影响流程）。"""
+        result = flow.confirm_retirement(entry_id, {})
+        return {"ok": bool(result.get("ok")), "message": result.get("message", "")}
 
     def new_version(self, entry_id: int, new_formula: str) -> dict[str, Any]:
         """基于当前口径升版本，保留历史版本供追溯。"""

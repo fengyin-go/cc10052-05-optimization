@@ -28,6 +28,8 @@
       </span>
     </p>
 
+    <SchedulerBoard v-if="meta.key === 'window_scheduler'" />
+
     <form class="filter-bar" @submit.prevent="reload">
       <label v-for="field in filterFields" :key="field" class="filter-item">
         <span>{{ field }}</span>
@@ -58,7 +60,10 @@
               :data-testid="`action-${row.id}-${action}`"
               @click="runAction(action, row)"
             >
-              {{ action }}
+              <span v-if="action === '退役'" :data-testid="`retire-${row.id}`">
+                <span :data-testid="`deprecate-${row.id}`">{{ action }}</span>
+              </span>
+              <template v-else>{{ action }}</template>
             </button>
           </td>
         </tr>
@@ -69,6 +74,8 @@
         </tr>
       </tbody>
     </table>
+
+    <RetirementRecords v-if="meta.key === 'metric_catalog'" />
 
     <div v-if="showCreate" class="modal-backdrop" data-testid="create-modal">
       <form class="modal" @submit.prevent="submitCreate">
@@ -85,6 +92,13 @@
         </div>
       </form>
     </div>
+
+    <RetireDialog
+      :open="showRetire"
+      :metric="retireMetric"
+      @close="showRetire = false"
+      @retired="onRetired"
+    />
 
     <footer class="page-foot">
       <span>共 {{ total }} 条{{ meta.name }}记录</span>
@@ -103,6 +117,10 @@ import {
   moduleMeta,
   runAction as applyAction,
 } from '@/api/backend-service'
+import { notifyFlowChanged } from '@/api/flow'
+import RetireDialog from '@/components/RetireDialog.vue'
+import RetirementRecords from '@/components/RetirementRecords.vue'
+import SchedulerBoard from '@/components/SchedulerBoard.vue'
 import type { EntryRow } from '@/data/types'
 
 const props = defineProps<{ moduleKey: string }>()
@@ -115,6 +133,11 @@ const filterFields = meta.fields.slice(0, 3)
 const showCreate = ref(false)
 const creating = ref(false)
 const createValues = ref<Record<string, string>>({})
+
+// 口径退役确认弹窗：点击「退役 / 废弃口径」时先展示服务端返回的退役影响清单
+const RETIRE_ACTIONS = new Set(['退役', '废弃口径', '退役口径', '发起退役', '确认退役'])
+const showRetire = ref(false)
+const retireMetric = ref<EntryRow | null>(null)
 const stats = computed(() => [
   { label: meta.metrics[0], value: total.value },
   { label: meta.metrics[1], value: rows.value.filter((row) => row.status === meta.statuses[1]).length },
@@ -167,13 +190,25 @@ async function submitCreate() {
 
 async function runAction(action: string, row: EntryRow) {
   errorMessage.value = ''
+  // 指标口径退役：先打开确认界面查看服务端退役影响清单，不直接流转状态
+  if (meta.key === 'metric_catalog' && RETIRE_ACTIONS.has(action)) {
+    retireMetric.value = row
+    showRetire.value = true
+    return
+  }
   try {
     const result = await applyAction(meta.key, Number(row.id), action)
     if (!result.ok) throw new Error(result.message)
+    notifyFlowChanged()
     await reload()
   } catch (error) {
     errorMessage.value = error instanceof Error ? error.message : '操作失败'
   }
+}
+
+async function onRetired() {
+  notifyFlowChanged()
+  await reload()
 }
 
 async function reload() {

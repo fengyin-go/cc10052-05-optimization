@@ -59,7 +59,12 @@ class BaseModuleService:
         rows.append(entry)
         return entry, []
 
-    def run_action(self, entry_id: int, action: str) -> tuple[dict[str, Any] | None, str]:
+    def run_action(
+        self,
+        entry_id: int,
+        action: str,
+        context: dict[str, Any] | None = None,
+    ) -> tuple[dict[str, Any] | None, str] | tuple[dict[str, Any] | None, str, dict[str, Any]]:
         entry = store.find(self.MODULE, entry_id)
         if entry is None:
             return None, f"{self.ENTITY} {entry_id} 不存在或已归档"
@@ -70,6 +75,32 @@ class BaseModuleService:
         entry["pending"] = target != self.STATUS_ORDER[-1]
         entry["abnormal"] = action in self.NEGATIVE_ACTIONS
         return entry, f"{self.ENTITY}已{action}"
+
+    def dispatch_action(self, entry_id: int, payload: Any) -> dict[str, Any]:
+        """资源路由的动作分派入口。
+
+        把子类 run_action 返回的 (entry, message) 或 (entry, message, extra)
+        统一整理成可直接构造 ActionResult 的字典；extra 里的键会提升到响应顶层。
+        """
+        context: dict[str, Any] = {}
+        if hasattr(payload, "model_dump"):
+            context = payload.model_dump()
+        elif isinstance(payload, dict):
+            context = dict(payload)
+        action = str(getattr(payload, "action", context.get("action", "")) or "").strip()
+        result = self.run_action(entry_id, action, context=context)
+        extra: dict[str, Any] = {}
+        if len(result) == 3:
+            entry, message, extra = result  # type: ignore[misc]
+        else:
+            entry, message = result  # type: ignore[misc]
+        response: dict[str, Any] = {
+            "ok": extra.pop("ok", entry is not None),
+            "message": message,
+            "entry": extra.pop("entry", entry),
+        }
+        response.update(extra)
+        return response
 
     def domain_snapshot(self) -> dict[str, Any]:
         """输出模块级数据质量快照，供跨模块消费和题位源码锚点使用。"""
